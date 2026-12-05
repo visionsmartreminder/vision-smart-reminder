@@ -29,7 +29,7 @@ function visibleReminders() {
 }
 
 function render(){ $('stats').replaceChildren();for(const [label,n] of [['Payments',rows.filter(r=>r.status==='Pending'&&r.type==='Payment').length],['Expiries',rows.filter(r=>r.status==='Pending'&&r.type==='Expiry').length],['Submissions',rows.filter(r=>r.status==='Pending'&&r.type==='Submission').length],['Overdue',rows.filter(r=>r.status==='Pending'&&days(r)<0).length]]){let e=document.createElement('section');e.textContent=label+' · '+n;$('stats').append(e)}$('records').replaceChildren();for(const r of visibleReminders()){let e=document.createElement('article'),h=document.createElement('h3'),p=document.createElement('p');h.textContent=r.title;p.textContent=`${r.scope} · ${r.type} · ${r.due_date} · ${r.amount==null?'': 'AED '+r.amount+' · '}${r.status!=='Pending'?(r.outcome||r.status):days(r)<0?'Overdue':days(r)===0?'Due today':days(r)+' days left'} · Alert: ${new Date(Date.parse(r.due_date)-lead(r)*86400000).toISOString().slice(0,10)}`;e.append(h,p);for(const [k,v] of Object.entries({Category:r.category,Responsible:r.responsible_person,Reference:r.reference_number,Remarks:r.remarks,Outcome:r.outcome,'Actual date':r.closed_on,'Amount paid':r.paid_amount,'Next due date':r.next_due_date,'Completion remarks':r.close_notes})){if(v){let x=document.createElement("p");x.textContent=k+": "+v;e.append(x)}}if(r.status==='Pending'&&days(r)<=lead(r))p.className='due';for(const [label,fn] of [...(r.status==='Pending'?[[closeAction(r)[0],()=>openClose(r)],['Edit',()=>edit(r)]]:[]),['WhatsApp share',()=>window.open('https://wa.me/?text='+encodeURIComponent(r.title+' — due '+r.due_date),'_blank','noopener,noreferrer')],['Delete',async()=>{if(confirm('Delete reminder?')){checkError(await db.from('reminders').delete().eq('id',r.id));await load()}}]]){let b=document.createElement('button');b.textContent=label;b.onclick=()=>run(fn);e.append(b)}$('records').append(e)}}
-async function activate(s){session=s;pushStatus('');clearExcel();resetEdit();$('closeDialog').close();if(s&&s.user.id!==owner){await db.auth.signOut();session=null;msg('Account not authorized');} $('login').hidden=!!session;$('private').hidden=!session;if(session)await load();else{rows=[];render()}}
+async function activate(s){session=s;pushStatus('');clearExcel();resetEdit();$('closeDialog').close();if(s&&s.user.id!==owner){await db.auth.signOut();session=null;msg('Account not authorized');} $('login').hidden=!!session;$('private').hidden=!session;if(session){void restorePushRegistration(session.user.id);await load()}else{rows=[];render()}}
 $('auth').onsubmit=e=>{e.preventDefault();run(async()=>{let f=new FormData(e.target);let d=checkError(await db.auth.signInWithPassword({email:f.get('email'),password:f.get('password')}));e.target.reset();await activate(d.session)})};$('logout').onclick=()=>run(async()=>{checkError(await db.auth.signOut());await activate(null);msg('Signed out')});$('refresh').onclick=()=>run(load);
 function resetEdit(){editing=null;$('form').reset();$('formTitle').textContent='Add reminder';$('cancelEdit').hidden=true}
 function edit(r){editing=r.id;let f=$('form').elements;for(const k of ['title','scope','type','amount','category','alert_days','responsible_person','reference_number','remarks'])f[k].value=r[k]??'';f.date.value=r.due_date;f.repeat.value=({None:'0',Monthly:'1',Yearly:'12'})[r.repeat_interval]||'0';$('formTitle').textContent='Edit reminder';$('cancelEdit').hidden=false;$('formTitle').scrollIntoView()}
@@ -42,6 +42,44 @@ $('closeForm').onsubmit=e=>{e.preventDefault();run(async()=>{let f=Object.fromEn
 async function check(){if(!session||!('Notification'in window)||Notification.permission!=='granted')return;for(const r of rows){let key='vision-alert-'+r.id+'-'+r.due_date;if(r.status==='Pending'&&days(r)>=0&&days(r)<=lead(r)&&!localStorage.getItem(key)){try{let reg=await navigator.serviceWorker.getRegistration();if(reg){await reg.showNotification('Vision Smart Reminder',{body:r.title+' — due '+r.due_date,tag:String(r.id)});localStorage.setItem(key,'1')}}catch{}}}}
 const vapidPublicKey = 'BHAEPR18NPrDzRyJQ8AAAxI8dKu0Kst1psGWdrK89YUsOMP1fa-cIZO8N_8PkN4Jd1R8mL1R-ERofuJx2mLZdtg';
 const pushStatus = text => { $('pushStatus').textContent = text; };
+
+async function savePushSubscription(subscription, userId) {
+  const { endpoint, keys } = subscription.toJSON();
+  if (!endpoint || !keys?.p256dh || !keys.auth) {
+    throw new Error('Incomplete push subscription');
+  }
+
+  checkError(await db.from('push_subscriptions').upsert({
+    user_id: userId,
+    endpoint,
+    p256dh: keys.p256dh,
+    auth_key: keys.auth,
+    device_name: 'Vision Smart Reminder',
+    enabled: true
+  }, { onConflict: 'endpoint' }));
+
+}
+
+async function restorePushRegistration(userId) {
+  if (!workerRegistration || !('Notification' in window) || Notification.permission !== 'granted') return;
+  try {
+    const registration = await workerRegistration;
+    const subscription = await registration.pushManager?.getSubscription();
+    if (session?.user.id !== userId) return;
+    if (!subscription) {
+      pushStatus('Select Enable device notifications to register this device again.');
+      return;
+    }
+    await savePushSubscription(subscription, userId);
+    if (session?.user.id === userId) {
+      pushStatus('Background notifications are enabled on this device.');
+    }
+  } catch {
+    if (session?.user.id === userId) {
+      pushStatus('Could not confirm device registration. Select Enable device notifications to retry.');
+    }
+  }
+}
 
 $('notify').onclick = () => run(async () => {
   if (!session) return;
@@ -85,20 +123,7 @@ $('notify').onclick = () => run(async () => {
       userVisibleOnly: true,
       applicationServerKey
     });
-    const { endpoint, keys } = subscription.toJSON();
-    if (!endpoint || !keys?.p256dh || !keys.auth) {
-      throw new Error('Incomplete push subscription');
-    }
-
-    checkError(await db.from('push_subscriptions').upsert({
-      user_id: session.user.id,
-      endpoint,
-      p256dh: keys.p256dh,
-      auth_key: keys.auth,
-      device_name: 'Vision Smart Reminder',
-      enabled: true
-    }, { onConflict: 'endpoint' }));
-
+    await savePushSubscription(subscription, session.user.id);
     pushStatus('Background notifications are enabled on this device.');
   } catch {
     pushStatus('Background notification setup failed. Try Enable device notifications again.');
